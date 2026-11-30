@@ -1,7 +1,7 @@
 import { saleCalendar, saleMargin, saleMetrics, saleNumber } from '/sales.js';
 import { featureIdeas, guideIdeas, knowledgeAreas, knowledgeTopics, prefersKnowledge, relevantGuides, starterGuides, topicForRequest } from '/knowledge.js';
 import { buildFilmIndex, compatibleFilmGroups, filmModelKey, filmTypes, fold, lookupFilmModels, parsedFilmQuestion } from '/films.js';
-import { assistantExamples, classifyShopRequest, extractCashInput, interpretRequest, monthPeriod, searchShopRecords } from '/assistant.js';
+import { assistantExamples, classifyShopRequest, extractCashInput, interpretRequest, monthPeriod, searchShopRecords, operationalIntent, spokenAmount, spokenPayment, spokenProduct } from '/assistant.js';
 import { createPartsPricing } from '/parts-pricing.js';
 import { startSession } from '/session.js';
 
@@ -1202,16 +1202,17 @@ function assistantPage() {
     ['orders', 'Ordens de serviço', 'Quais ordens estão pendentes?', 'clipboard'],
     ['technical', 'Assistência técnica', 'Celular não carrega. O que conferir primeiro?', 'book'],
     ['sales', 'Venda de acessórios', 'Como escolher um carregador para o cliente?', 'book'],
+    ['auto', 'Registrar venda falando', 'Vendi uma capinha de iPhone por 30 reais no débito', 'cart'],
     ['product', 'Cadastrar produto', assistantExamples.product, 'box'],
     ['service', 'Criar ordem de serviço', assistantExamples.service, 'clipboard']
   ];
-  return pageHead('Assistente', 'Consulte a loja, peça orientações ou dite um cadastro.') +
+  return pageHead('Assistente', 'Converse com a loja. Diga o que vendeu, qual serviço chegou ou o que precisa consultar.') +
     '<div class="assistant-grid"><section class="panel assistant-panel"><div class="assistant-intro"><span class="assistant-icon">' +
     icon('sparkles') + '</span><div><h2>Como posso ajudar na loja?</h2><p>Consulte a base da equipe, o estoque, o caixa, ordens de serviço e películas.</p></div></div>' +
     '<form id="assistant-form" class="assistant-form"><label for="assistant-mode">O que você quer fazer?</label>' +
     '<select id="assistant-mode">' + options([['auto', 'Identificar automaticamente'], ['lookup', 'Consultar a loja'], ['knowledge', 'Consultar guias'], ['product', 'Cadastrar produto'], ['service', 'Criar ordem de serviço']], state.assistantMode) +
     '</select><label for="assistant-text">Seu pedido</label><textarea id="assistant-text" maxlength="1500" required rows="5"' +
-    ' placeholder="Ex.: Qual película serve no Moto G60?">' + esc(state.assistantText) + '</textarea>' +
+    ' placeholder="Ex.: Vendi uma capinha por 30 reais no débito">' + esc(state.assistantText) + '</textarea>' +
     '<div class="assistant-actions">' + button('Falar', { symbol: 'mic', action: 'voice-toggle', disabled: !speechAvailable }) +
     button('Enviar pedido', { type: 'submit', style: 'primary', symbol: 'sparkles', disabled: state.assistantBusy }) + '</div>' +
     '<p class="assistant-hint">' + (speechAvailable ? 'O navegador pode usar seu serviço de transcrição ao ativar o microfone.' :
@@ -1321,9 +1322,153 @@ function stopAssistant() {
   assistantMessage = '';
 }
 
+// Keep the conversation on the assistant page, using the same authenticated
+// transaction endpoints as the normal forms. Pending IDs survive a retry.
+let operationalPending = null;
+let operationalHistory = [];
+function operationalReply(user, reply) {
+  operationalHistory.push({ user, reply });
+  operationalHistory = operationalHistory.slice(-12);
+  assistantAnswer = '<div class="operational-chat">' + operationalHistory.map(({user,reply}) =>
+    '<div class="operational-user"><strong>Você</strong><p>' + esc(user) + '</p></div>' +
+    '<div class="operational-bot"><strong>Assistente TechPlace</strong><p>' + esc(reply) + '</p></div>').join('') + '</div>';
+}
+function operationalQuestion(d) {
+  if (d.kind === 'sale') {
+    if (!d.productRecord) {
+      const matches = spokenProduct(d.product || '', state.products);
+      if (matches.length === 1) d.productRecord = matches[0];
+      else {
+        d.waiting = 'product';
+        return matches.length > 1 ? 'Qual desses produtos você vendeu? ' + matches.slice(0,8).map(p=>p.name + ' (' + p.code + ')').join('; ') :
+          'Não encontrei esse produto no estoque. Fale o nome completo, modelo ou código.';
+      }
+    }
+    if (Number(d.productRecord.qty) < d.qty) {
+      d.waiting = 'product';
+      d.productRecord = null;
+      return 'O estoque desse produto não tem quantidade suficiente. Informe o produto correto ou diga cancelar.';
+    }
+    if (!Number.isSafeInteger(d.total) || d.total <= 0 || d.total % d.qty !== 0) {
+      d.waiting = 'total'; return 'Qual foi o valor total da venda em reais?';
+    }
+    if (!d.payment) { d.waiting = 'payment'; return 'Como foi o pagamento: Pix, dinheiro, débito ou crédito?'; }
+    d.waiting = 'confirm';
+    return 'Vou registrar ' + d.qty + ' × ' + d.productRecord.name + ', total ' + money(d.total) +
+      ', ' + d.payment + ', em ' + displayDay(d.day) + '. Posso salvar? Diga sim ou cancelar.';
+  }
+  if (d.kind === 'service') {
+    if (!d.title || d.title.length > 120) { d.waiting = 'title'; return 'Qual é o serviço e o modelo do aparelho?'; }
+    if (!d.customer || d.customer.length > 100) { d.waiting = 'customer'; return 'Qual é o nome do cliente?'; }
+    if (d.amount === undefined) { d.waiting = 'amount'; return 'Qual é o valor do serviço? Se ainda não sabe, diga sem valor.'; }
+    d.waiting = 'confirm';
+    return 'Vou abrir uma ordem para ' + d.customer + ': ' + d.title + ', ' +
+      (d.amount === null ? 'sem orçamento definido' : money(d.amount)) + ', status aberta. Posso salvar?';
+  }
+  if (d.kind === 'finish') {
+    if (!d.order) {
+      const s = fold(d.customer || '').trim();
+      const matches = state.orders.filter(o => ['open','working'].includes(o.status) &&
+        (fold(o.customer) === s || (s.length > 2 && fold(o.customer).split(/\s+/).includes(s)) ||
+         (s && String(o.number) === s.replace(/^#/,''))));
+      if (matches.length !== 1) {
+        d.waiting = 'customer'; return matches.length ? 'Qual ordem? ' + matches.slice(0,8).map(o=>'#'+o.number+' '+o.customer+' – '+o.title).join('; ') :
+          'Não encontrei uma ordem aberta com esse nome. Informe o nome completo ou número da OS.';
+      }
+      d.order = matches[0];
+    }
+    d.waiting = 'confirm';
+    return 'Vou concluir a OS #' + d.order.number + ' de ' + d.order.customer + ': ' + d.order.title +
+      '. Isso não registra um pagamento. Posso concluir?';
+  }
+  if (d.kind === 'expense') {
+    if (!d.description || d.description.length > 120) { d.waiting = 'description'; return 'Qual foi a despesa?'; }
+    if (!Number.isSafeInteger(d.amount) || d.amount <= 0) { d.waiting = 'amount'; return 'Qual foi o valor da despesa?'; }
+    if (!d.payment) { d.waiting = 'payment'; return 'Qual foi a forma de pagamento?'; }
+    d.waiting = 'confirm';
+    return 'Vou registrar a despesa ' + d.description + ', ' + money(d.amount) + ', ' + d.payment + '. Posso salvar?';
+  }
+}
+async function operationalSave(d) {
+  const base = { id: d.id, operation: d.id };
+  if (d.kind === 'sale') {
+    await postShop({...base, action:'sale-add', day:d.day, payment:d.payment, customer:'', notes:'',
+      items:[{ product_id:d.productRecord.id, qty:d.qty, unit_cost:Number(d.productRecord.cost), unit_price:d.total/d.qty }]});
+    return 'Venda registrada: ' + money(d.total) + '. Estoque e caixa atualizados.';
+  }
+  if (d.kind === 'service') {
+    await postShop({...base,action:'service-add',title:d.title,customer:d.customer,amount:d.amount,status:'open',phone:'',due_day:null,notes:''});
+    return 'Ordem de serviço criada para ' + d.customer + '.';
+  }
+  if (d.kind === 'finish') {
+    const o=d.order;
+    await postShop({...base,action:'service-edit',id:o.id,revision:o.revision,title:o.title,customer:o.customer,
+      amount:o.amount===null?null:Number(o.amount),status:'done',phone:o.phone||'',due_day:o.due_day||null,notes:o.notes||''});
+    return 'Ordem #' + o.number + ' concluída.';
+  }
+  await postShop({...base,action:'cash-add',kind:'out',day:d.day,description:d.description,amount:d.amount,payment:d.payment,
+    category:'Outras despesas',contact:'',reference:'',notes:''});
+  return 'Despesa registrada: ' + money(d.amount) + '.';
+}
+async function operationalTurn(text, initial) {
+  state.assistantBusy=true;
+  assistantMessage='Processando pedido…';
+  memoryEvent=undefined;
+  updateAssistantControls();
+  let response;
+  try {
+    const normalized=fold(text).trim().replace(/[.!?]+$/,'');
+    let d=operationalPending;
+    if (d && /^(?:cancelar|cancela|nao|desistir)$/.test(normalized)) {
+      if (d.attempted) {
+        response='O envio anterior pode ter sido recebido. Diga sim para verificar usando o mesmo registro; não repita o lançamento.';
+      } else {
+        operationalPending=null;
+        response='Pedido cancelado. Nenhum registro foi alterado.';
+      }
+    } else if (d) {
+      if (d.waiting==='confirm') {
+        if (/^(?:sim|pode|pode salvar|pode concluir|confirmo|confirmar|salvar|isso|correto|isso mesmo)$/.test(normalized)) {
+          d.attempted=true;
+          response=await operationalSave(d);
+          operationalPending=null;
+          await load({live:true});
+        } else response='Diga sim para confirmar ou cancelar para refazer o pedido.';
+      } else if (initial) {
+        response='Já existe um pedido em andamento. Responda à pergunta anterior ou diga cancelar.';
+      } else {
+        if (d.waiting==='product') { d.product=text; d.productRecord=null; }
+        else if (d.waiting==='payment') d.payment=spokenPayment(text);
+        else if (d.waiting==='total') d.total=spokenAmount(text,true);
+        else if (d.waiting==='amount') d.amount=d.kind==='service' && /^(?:sem valor|a definir|nao sei|sem orcamento)$/.test(normalized) ? null : spokenAmount(text,true);
+        else if (['title','customer','description'].includes(d.waiting)) d[d.waiting]=text.trim();
+        response=operationalQuestion(d);
+      }
+    } else if (initial.kind==='unsupported-payment') {
+      response='Para evitar duplicar recebimentos de uma venda ou ordem, confira o lançamento correspondente no caixa. Este comando ainda não registra pagamentos.';
+    } else {
+      if (!state.ready && !await load({live:true})) throw Error('Não consegui consultar a loja.');
+      d={...initial,id:crypto.randomUUID()};
+      operationalPending=d;
+      response=operationalQuestion(d);
+    }
+  } catch(error) {
+    response='Não consegui confirmar o registro: '+error.message+
+      (operationalPending?.attempted ? ' Diga sim para repetir com o mesmo identificador; não lance novamente.' : '');
+  } finally {
+    state.assistantText='';
+    assistantMessage='';
+    state.assistantBusy=false;
+    operationalReply(text,response || 'Não consegui interpretar o pedido.');
+    updateAssistantControls();
+  }
+}
+
 async function prepareDraft() {
   const text = state.assistantText.trim();
   if (state.assistantBusy || microphone || !text) return;
+  const operational = state.assistantMode === 'auto' ? operationalIntent(text, today) : null;
+  if (state.assistantMode === 'auto' && (operationalPending || operational)) return operationalTurn(text, operational);
   const run = ++assistantRun;
   state.assistantBusy = true;
   assistantAnswer = '';
