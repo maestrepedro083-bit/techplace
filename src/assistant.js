@@ -323,3 +323,81 @@ export function extractCashInput(text, today) {
     payment: method, day: fields.day ? dueDay(fields.day, today) || '' : today
   };
 }
+
+
+// Operational intents are deliberately separate from the informational assistant.
+// Never infer an unstated payment, amount or an ambiguous product.
+export function spokenPayment(text) {
+  const s = fold(text);
+  const matches = [
+    [/\bpix\b/, 'Pix'], [/\bdinheiro\b|\bespecie\b/, 'Dinheiro'],
+    [/\bdebito\b/, 'Cartão de débito'], [/\bcredito\b/, 'Cartão de crédito'],
+    [/\btransferencia\b/, 'Transferência'], [/\bboleto\b/, 'Boleto']
+  ].filter(([pattern]) => pattern.test(s));
+  return matches.length === 1 ? matches[0][1] : undefined;
+}
+
+export function spokenAmount(text, standalone = false) {
+  const s = fold(text).trim();
+  const number = '(?:\\d[\\d.,]*|(?:' + Object.keys(words).join('|') + '|mil)(?:\\s+(?:e|mil|' + Object.keys(words).join('|') + '))*)';
+  const m = s.match(new RegExp('(?:r\\$\\s*|\\b(?:por|valor(?: de)?|custou|total(?: de)?)\\s+(?:r\\$\\s*)?)(' + number + ')(?:\\s+reais?)?\\b')) ||
+    s.match(new RegExp('\\b(' + number + ')\\s+reais?\\b'));
+  if (m) return price(m[1]);
+  if (standalone) return price(s.replace(/^(?:foi|fica|sao|e)\s+/, '').replace(/\s+(?:no|na|em|via|pelo|pela)\s+.*$/, ''));
+}
+
+export function spokenProduct(text, products) {
+  const query = fold(text).replace(/\bcapinhas?\b/g, 'capa').replace(/\bpeliculas\b/g,'pelicula');
+  const tokens = query.split(/[^\p{L}\p{N}]+/u).filter(w => w && !['de','do','da','para','um','uma','o','a'].includes(w));
+  if (!tokens.length) return [];
+  return products.filter(p => {
+    const v = fold(p.name + ' ' + p.code).replace(/\bcapinhas?\b/g,'capa').replace(/\bpeliculas\b/g,'pelicula');
+    const keys = v.split(/[^\p{L}\p{N}]+/u);
+    return tokens.every(w => keys.includes(w));
+  });
+}
+
+export function operationalIntent(text, today) {
+  const raw = text.normalize('NFC').trim();
+  const s = fold(raw);
+  if (/\b(?:como|quanto|qual|quais|onde|quantos|quantas)\b/.test(s) || /\b(?:nao|nunca|talvez|se)\b/.test(s) || /\?/.test(s)) return null;
+  const day = /\bontem\b/.test(s) ? addDays(today, -1) : today;
+  if (/\b(?:vendi|vendemos|registra(?:r)? (?:uma )?venda|lanca(?:r)? (?:uma )?venda|nova venda)\b/.test(s)) {
+    const prefix = s.match(/\b(?:vendi|vendemos|registra(?:r)? (?:uma )?venda|lanca(?:r)? (?:uma )?venda|nova venda)\b\s*(?:de\s+)?/);
+    let product = raw.slice(prefix.index + prefix[0].length);
+    product = product.split(/\s+(?:por|no valor|valor|r\$|no d[eé]bito|no cr[eé]dito|no pix|em dinheiro|pagamento|via|cliente|hoje|ontem)\b/i)[0]
+      .replace(/\s+(?:r\$\s*)?[\d.,]+\s*(?:reais?)?(?:\s+.*)?$/i, '')
+      .replace(/\s+(?:colocar a[ií]|lan[cç]a a[ií]|registra a[ií]).*$/i,'').trim();
+    const quantity = product.match(/^(\d+|um|uma|dois|duas|tres|três|quatro|cinco)\s+(?:unidades?\s+de\s+)?/i);
+    const qty = quantity ? integer(quantity[1]) : 1;
+    if (quantity) product = product.slice(quantity[0].length);
+    // Amount stated with "cada" is a unit price; otherwise a total.
+    const amount = spokenAmount(raw);
+    const multiple = /\b(?:e mais|junto com|alem de)\b/.test(s);
+    return {kind:'sale', product:multiple ? '' : product, qty, total: amount !== undefined && /\bcada\b/.test(s) ? amount * qty : amount, payment:spokenPayment(raw), day};
+  }
+  if (/\b(?:finalizei|terminei|conclui|finalizar|concluir)\b/.test(s) && /\b(?:servico|ordem|celular|aparelho|cliente|os)\b/.test(s)) {
+    const client = raw.replace(/^.*?\b(?:finalizei|terminei|conclu[ií]|finalizar|concluir)\s*/i,'')
+      .replace(/^(?:(?:o|a|um|uma)\s+)?(?:servi[cç]o|ordem(?: de servi[cç]o)?|celular|aparelho|os)\s*(?:d[aoe]\s+|para\s+|cliente\s+)?/i,'').trim();
+    return {kind:'finish',customer:client};
+  }
+  if (/\b(?:servico|ordem de servico|abrir os|nova os|nova ordem)\b/.test(s) &&
+      (/\b(?:cliente|para)\b/.test(s) || /\b(?:abrir|abri|criar|cria|nova|novo|registrar)\b/.test(s))) {
+    const marker = s.match(/\b(?:cliente|para)\s+/);
+    let customer = marker ? raw.slice(marker.index + marker[0].length).split(/\s*[,;]|\s+(?:valor|por|prazo|telefone|r\$)\b/i)[0].trim() : '';
+    let title = marker ? raw.slice(0,marker.index) : raw;
+    title = title.replace(/^.*?\b(?:ordem de servi[cç]o|servi[cç]o|abrir os|nova os|nova ordem)\s*(?:de\s+)?/i,'')
+      .replace(/\s+(?:da|do|de)\s*$/i,'').replace(/\s+(?:valor|por|prazo|r\$).*$/i,'').trim();
+    if (customer) customer = customer.replace(/^(?:a|o)\s+/i,'');
+    return {kind:'service',title,customer,amount:spokenAmount(raw),day};
+  }
+  if (/\b(?:paguei|pagamos|gastei|gastamos|recebi|recebemos)\b/.test(s)) {
+    // A customer payment can refer to an existing OS; do not create a duplicate receipt.
+    if (/\b(?:recebi|recebemos)\b/.test(s) || /\b(?:cliente|ordem|servico)\b/.test(s)) return {kind:'unsupported-payment'};
+    let description = raw.replace(/^.*?\b(?:paguei|pagamos|gastei|gastamos)\s*/i,'')
+      .replace(/^(?:r\$\s*)?[\d.,]+\s*(?:reais?)?\s*(?:de|da|do|com|em)?\s*/i,'')
+      .split(/\s+(?:por|valor|no pix|no d[eé]bito|no cr[eé]dito|em dinheiro|via)\b/i)[0].trim();
+    return {kind:'expense',description,amount:spokenAmount(raw) ?? spokenAmount(raw.replace(/^.*?\b(?:paguei|pagamos|gastei|gastamos)\s*/i,'').split(/\s+(?:de|da|do|com|em)\s+/i)[0],true),payment:spokenPayment(raw),day};
+  }
+  return null;
+}
